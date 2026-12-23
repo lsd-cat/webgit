@@ -134,7 +134,7 @@ index.write_text(html)
 config = json.loads(Path("webcat/webcat.config.json").read_text())
 
 # The workflow exports VERSION (the tag for a release, the commit otherwise)
-# and stamps the same value into the manifest. Outside CI, fall back to the
+# and stamps a release's into the manifest. Outside CI, fall back to the
 # same `git describe` that `git_version!()` bakes into the wasm, and to the
 # config's own version when there's no checkout to describe.
 version = os.environ.get("VERSION")

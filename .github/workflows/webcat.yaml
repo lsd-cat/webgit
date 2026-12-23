@@ -1,22 +1,35 @@
 name: Build + WEBCAT
 
-# Builds dist/ and, on a tag, signs a WEBCAT manifest for it with Sigstore
-# using this workflow's OIDC identity, then publishes the built site plus its
-# WEBCAT metadata as a release archive.
+# Builds dist/ and, on a tag, releases it with WEBCAT: `webcat release` signs
+# a manifest for it with Sigstore using this workflow's OIDC identity and
+# writes the release archive, published under the tag.
 #
-# The manifest commits to the exact bytes in dist/, so whatever serves webgit
-# has to serve *this* archive, unpacked as-is, and send the Content-Security-
-# Policy header from webcat/webcat.config.json on every response, byte for
-# byte — the extension compares it against the signed manifest.
+# Whatever serves webgit has to serve that archive unpacked as-is and send the
+# Content-Security-Policy header from webcat/webcat.config.json on every
+# response, byte for byte: the extension compares it against the manifest.
 #
-# One-time setup, before the first tag:
-#   1. Serve enrollment.json, manifest.json and bundle.json from
-#      /.well-known/webcat/ on the deployment domain.
-#   2. Enroll the domain at https://enroll.webcat.tech/.
+# The archive is dist/ plus .well-known/webcat/, the site's history: every
+# enrollment and signed manifest ever released, and the current bundle.json.
+# `webcat release` builds on the archive of the release git.legoktm.com
+# serves (`origin` and `artifact` in the config), so release archives must
+# stay available.
 #
-# webcat/enrollment.json carries a snapshot of the Sigstore community trusted
-# root and pins the signing identity to tagged runs of this workflow. It has to
-# be regenerated (and re-enrolled, with a cooldown) when that root rotates.
+# The enrollment is not in this repository: `webcat release` takes the one
+# the site serves at /.well-known/webcat/enrollment.json. When
+# `webcat enrollment status git.legoktm.com` warns that the Sigstore trusted
+# root has moved on, make a fresh one and serve it before the next tag:
+#
+#   webcat enrollment create --type sigstore --community-trusted-root \
+#     --identity '^https://github.com/legoktm/webgit/.github/workflows/webcat.yaml@refs/tags/' \
+#     --issuer https://token.actions.githubusercontent.com \
+#     --claim 1.3.6.1.4.1.57264.1.11=github-hosted \
+#     --claim 1.3.6.1.4.1.57264.1.12=https://github.com/legoktm/webgit \
+#     --claim '1.3.6.1.4.1.57264.1.14=^refs/tags/' \
+#     --max-age 15552000 -o enrollment.json
+#
+# A changed enrollment is submitted with `webcat enrollment submit
+# git.legoktm.com` once the release is deployed. Until the chain records it,
+# visitors verify through bundle-prev.json, which the release writes.
 
 on:
   push:
@@ -31,9 +44,6 @@ env:
   # way it does for a local build.
   TRUNK_VERSION: v0.22.2
   TRUNK_SHA256: 26fca8a9952e46cd7d8b8b9a2e2c1786c090fc14b8e10b6678ab4d0f9f1a385f
-  # Bumping this can change the enrollment and manifest formats; regenerate
-  # webcat/enrollment.json from the same commit when it moves.
-  WEBCAT_CLI_COMMIT: c40cb1d21461fde60a2e042551d31340a96c8046
   # The manifest's version field: the tag for a release, the commit otherwise.
   VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.sha }}
 
@@ -41,11 +51,8 @@ jobs:
   webcat:
     runs-on: ubuntu-latest
     permissions:
-      # Sigstore signs against the workflow's OIDC identity, which is what
-      # webcat/enrollment.json pins.
-      id-token: write
-      # Publishing the release archive.
-      contents: write
+      id-token: write   # the Sigstore identity the enrollment pins
+      contents: write   # the release archive
     steps:
       - uses: actions/checkout@v4
         with:
@@ -74,94 +81,35 @@ jobs:
           trunk build --release
           rm -f dist/.trunk-lock
 
-      # Pinned to the commit webcat/enrollment.json was generated with. Not
-      # the npm release: 0.1.2 still writes the legacy identity/issuer
-      # enrollment shape that the extension no longer accepts. Not `npx tsx
-      # src/cli.ts` either, which is how the upstream workflows invoke it —
-      # that fails at this commit on an ESM named export — so build the
-      # bundled CLI and run that.
-      - name: Build the WEBCAT CLI
-        run: |
-          set -euo pipefail
-          git clone -q https://github.com/freedomofpress/webcat-cli "$RUNNER_TEMP/webcat-cli"
-          cd "$RUNNER_TEMP/webcat-cli"
-          git checkout -q "$WEBCAT_CLI_COMMIT"
-          npm ci --no-audit --no-fund
-          npm run build
-          mkdir -p "$HOME/.local/bin"
-          printf '#!/bin/sh\nexec node "%s/dist/cli.cjs" "$@"\n' "$RUNNER_TEMP/webcat-cli" \
-            > "$HOME/.local/bin/webcat"
-          chmod +x "$HOME/.local/bin/webcat"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
 
+      # Any 1.x: fixes arrive on their own. A new major can change the
+      # enrollment and manifest formats, so that one is taken on purpose.
+      - name: Install the WEBCAT CLI
+        run: npm install -g @freedomofpress/webcat-cli@1
+
+      # A push to main only generates the manifest: enough to catch a broken
+      # config or an unexpected file in dist/ without a transparency log entry.
+      # The manifest needs an orderable version, so the config's own stands in.
+      - name: Generate the WEBCAT manifest
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        run: webcat manifest generate --type sigstore -c webcat/webcat.config.json -d dist
+
+      # Everything below runs for releases only.
       - name: Populate the version in webcat.config.json
+        if: startsWith(github.ref, 'refs/tags/')
         run: |
           set -euo pipefail
           jq --arg v "$VERSION" '.version = $v' webcat/webcat.config.json > webcat.config.tmp
           mv webcat.config.tmp webcat/webcat.config.json
 
-      # Hashes every file in dist/. `.well-known/` is a dot-directory, so the
-      # scan skips it and the metadata copied there below never has to hash
-      # itself. The wasm goes to the manifest's `wasm` list rather than
-      # `files`: it is checked where it is instantiated, not where it is
-      # fetched.
-      - name: Generate the WEBCAT manifest
-        run: |
-          webcat manifest generate \
-            --type sigstore \
-            --config webcat/webcat.config.json \
-            --directory dist \
-            --output webcat/manifest_unsigned.json
-
-      # Everything below runs for releases only. A push to main gets as far as
-      # generating the manifest, which is enough to catch a broken config or an
-      # unexpected file in dist/ without spending a transparency log entry.
-      - name: Get the GitHub OIDC token
-        id: oidc
+      # Generates, signs and verifies the manifest, writes .well-known/webcat/
+      # and the archive named by `artifact`.
+      - name: Release
         if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          set -euo pipefail
-          TOKEN="$(curl -sS \
-            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sigstore" \
-            | jq -r .value)"
-          echo "::add-mask::$TOKEN"
-          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
-
-      - name: Sign the manifest with Sigstore
-        if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          webcat manifest sign \
-            --type sigstore \
-            --input webcat/manifest_unsigned.json \
-            --output webcat/manifest.json \
-            --oidc-token "${{ steps.oidc.outputs.token }}"
-
-      - name: Assemble the WEBCAT bundle
-        if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          webcat bundle create \
-            -e webcat/enrollment.json \
-            -m webcat/manifest.json \
-            -o webcat/bundle.json
-
-      # Catches a manifest the enrollment can't actually validate — a wrong
-      # signer identity, or a threshold no longer met — before it ships.
-      # TODO: only works for sigsum
-      #- name: Verify the bundle
-      #  if: startsWith(github.ref, 'refs/tags/')
-      #  run: webcat manifest verify webcat/bundle.json
-
-      - name: Copy the WEBCAT metadata into dist/
-        if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          set -euo pipefail
-          mkdir -p dist/.well-known/webcat
-          cp webcat/enrollment.json webcat/manifest.json webcat/bundle.json \
-            dist/.well-known/webcat/
-
-      - name: Create the release archive
-        if: startsWith(github.ref, 'refs/tags/')
-        run: tar -czf "webgit-${VERSION}.tar.gz" -C dist .
+        run: webcat release --type sigstore -c webcat/webcat.config.json
 
       - name: Publish the GitHub release
         if: startsWith(github.ref, 'refs/tags/')
